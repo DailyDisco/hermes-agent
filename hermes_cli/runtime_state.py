@@ -196,8 +196,23 @@ def lease_directory(generation: Path) -> Callable[[], None]:
     return release
 
 
-def collect_generations(project: Path, *, min_age_seconds: float = 86400) -> list[Path]:
-    """Remove unselected lease-managed generations after their readers exit."""
+# Young unleased generations stay so a reader that never takes a lease can finish (a child
+# spawned with the generation on PYTHONPATH, a boot between selection and lease_generation).
+# That grace is a day, and a launch loop commits one generation per launch (#122349, #160196),
+# so the young set is otherwise unbounded. Only this many of the newest unleased ones survive;
+# the rest are collected as if they had aged out. A leased generation is never a victim and
+# does not consume a slot.
+RECENT_UNLEASED_GENERATIONS_KEPT = 2
+
+
+def collect_generations(project: Path, *, min_age_seconds: float = 86400,
+                        keep_recent: int = RECENT_UNLEASED_GENERATIONS_KEPT) -> list[Path]:
+    """Remove unselected lease-managed generations after their readers exit.
+
+    A generation younger than *min_age_seconds* survives without a lease only while it is
+    one of the *keep_recent* newest such generations. Leased generations, the selected
+    generation, and directories without a ``.lease-managed`` marker are never removed.
+    """
     from pm.environments import selected_venv
     removed = []
     root = install_state_dir(project)
@@ -211,15 +226,31 @@ def collect_generations(project: Path, *, min_age_seconds: float = 86400) -> lis
         generations = root / "environments"
         if not generations.is_dir():
             return removed
+        young: list[tuple[float, Path]] = []
+        now = time.time()
         for generation in generations.iterdir():
             if generation.is_symlink() or not generation.is_dir() or generation.resolve() == selected:
                 continue
             marker = generation / ".lease-managed"
-            if not marker.is_file() or time.time() - marker.stat().st_mtime < min_age_seconds:
+            if not marker.is_file():
+                continue
+            published = marker.stat().st_mtime
+            if now - published < min_age_seconds:
+                young.append((published, generation))
                 continue
             if not leases_held(generation):
                 shutil.rmtree(long_root(generation))
                 removed.append(generation)
+        # Newest first. A held lease is never a victim and does not use a slot.
+        kept = 0
+        for _published, generation in sorted(young, key=lambda item: item[0], reverse=True):
+            if leases_held(generation):
+                continue
+            if kept < keep_recent:
+                kept += 1
+                continue
+            shutil.rmtree(long_root(generation))
+            removed.append(generation)
         collect_lease_dirs(root / "leases" / "environments", generations)
     return removed
 

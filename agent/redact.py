@@ -42,6 +42,12 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro
     redact_registered_vault_values,
     register_vault_redaction_value,
 )
+from agent.redact_transcript import (  # re-exported: transcript, Luhn card, OAuth state helpers
+    luhn_valid,
+    redact_oauth_state_in_url,
+    scrub_card_numbers,
+    scrub_transcript,
+)
 from agent.file_safety import HOME_CREDENTIAL_FILES
 
 logger = logging.getLogger(__name__)
@@ -1220,6 +1226,7 @@ def _is_sensitive_url_param(name: str) -> bool:
 def _redact_strict_url_credentials(text: str) -> str:
     """Strict egress-boundary redaction of URL credentials (absolute, relative and
     network references); preserves keys, separators, public params, hosts, paths."""
+    text = redact_oauth_state_in_url(text)
     text = _STRICT_URL_PARAM_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}=***"
         if _is_sensitive_url_param(m.group(2)) else m.group(0), text)
@@ -1648,6 +1655,9 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
 
     if "+" in text and not keep_phone_numbers:  # opt-out: agent.redact_phone_policy
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
+
+    if not code_file:
+        text = scrub_card_numbers(text, strict_iin_for_unspaced=True)
 
     return text
 

@@ -238,6 +238,10 @@ def assemble_api_request(
             protected_start_idx=getattr(agent, "_current_tool_loop_start", None),
         )
 
+    from agent.progress_reminder import apply_silent_step_reminders
+
+    api_messages = apply_silent_step_reminders(agent, api_messages)
+
     # No send-time pad loop here: ``repair_empty_non_final_messages`` (inside
     # ``_sanitize_api_messages``) is the single owner of empty-turn repair.
 

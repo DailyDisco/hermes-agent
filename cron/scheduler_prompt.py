@@ -286,7 +286,10 @@ _CRON_HINT = (
     "the task now. NEVER create or update a cron job because of "
     "recurring or future-schedule language in the task prompt below; "
     "treat phrasing like \"each Monday\" or \"every day at 9\" as "
-    "context for this run, not as a request to schedule another job.]\n\n"
+    "context for this run, not as a request to schedule another job. "
+    "UNATTENDED: Nobody is watching this run, and nobody can answer a "
+    "question until it ends — complete the task autonomously or report "
+    "what blocked you.]\n\n"
 )
 
 
@@ -361,6 +364,11 @@ def _build_job_prompt(
         has_injected_data = True
 
     prompt = _CRON_HINT + _run_time_line(job) + prompt
+    from cron.routine_checklist import checklist_closure_note, routine_parts
+
+    closure_note = checklist_closure_note(routine_parts(user_prompt))
+    if closure_note:
+        prompt = f"{prompt}\n\n{closure_note}"
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(

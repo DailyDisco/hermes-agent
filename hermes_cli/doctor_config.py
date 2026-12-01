@@ -167,12 +167,43 @@ def _check_mcp_security(should_fix: bool, f: Finding) -> None:
         check_ok("No suspicious MCP stdio commands")
 
 
+def collect_dual_anthropic_credential_warning(env_map: dict | None = None) -> tuple[str, str] | None:
+    """Warn when both Anthropic API key and OAuth/session token credentials are configured."""
+    effective = os.environ if env_map is None else env_map
+    has_api_key = bool(str(effective.get("ANTHROPIC_API_KEY") or "").strip())
+    oauth_vars = [k for k in ("ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN") if str(effective.get(k) or "").strip()]
+    if has_api_key and oauth_vars:
+        return (
+            f"Both {', '.join(oauth_vars)} and ANTHROPIC_API_KEY are set",
+            f"agent/anthropic_credentials.py prefers {oauth_vars[0]} over ANTHROPIC_API_KEY; "
+            f"unset {oauth_vars[0]} if you intend to bill ANTHROPIC_API_KEY.",
+        )
+    return None
+
+
+def _parse_env_lines(content: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            parsed[key] = val
+    return parsed
+
+
 @doctor_check()
 def _check_env_file(should_fix: bool, f: Finding) -> None:
     """Managed scope plus ~/.hermes/.env presence and provider credentials."""
     from hermes_cli.doctor import HERMES_HOME, PROJECT_ROOT, _DHH
     managed_scope_check()
     env_path = HERMES_HOME / '.env'
+    file_env: dict[str, str] = {}
     if env_path.exists():
         check_ok(f"{_DHH}/.env file exists")
         # UTF-8 first; latin-1 fallback for Windows Notepad/cp1252 files (matches env_loader._load_dotenv_with_fallback).
@@ -180,6 +211,7 @@ def _check_env_file(should_fix: bool, f: Finding) -> None:
             content = env_path.read_text(encoding="utf-8-sig")
         except UnicodeDecodeError:
             content = env_path.read_text(encoding="latin-1")
+        file_env = _parse_env_lines(content)
         if not check_bool(_has_provider_env_config(content), "API key or custom endpoint configured", f"No API key found in {_DHH}/.env"):
             f.issues.append("Run 'hermes setup' to configure API keys")
     elif (PROJECT_ROOT / '.env').exists():  # project root as fallback
@@ -198,6 +230,15 @@ def _check_env_file(should_fix: bool, f: Finding) -> None:
         else:
             check_info("Run 'hermes setup' to create one")
             f.issues.append("Run 'hermes setup' to create .env")
+    effective_env = dict(file_env)
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        val = os.environ.get(key)
+        if val is not None and str(val).strip():
+            effective_env[key] = val
+    dual_warning = collect_dual_anthropic_credential_warning(effective_env)
+    if dual_warning is not None:
+        check_warn(dual_warning[0])
+        check_info(dual_warning[1])
 
 
 def _known_provider_ids(cfg: dict) -> tuple[set, list, object, object, object]:

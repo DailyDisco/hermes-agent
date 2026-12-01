@@ -16,6 +16,10 @@ from typing import Any, Dict, List, Optional
 
 from utils import normalize_proxy_env_vars
 
+from agent.anthropic_context_editing import (
+    CONTEXT_EDITING_BETA, is_context_editing_rejection, mark_context_editing_refused,
+    resolve_anthropic_context_editing_payload, strip_context_editing_from_kwargs,
+)
 from agent.anthropic_credentials import _is_oauth_token, anthropic_route_is_oauth, is_native_anthropic_host
 from agent.anthropic_endpoints import (
     _base_url_needs_context_1m_beta, _is_azure_anthropic_endpoint, _is_kimi_coding_endpoint,
@@ -688,6 +692,8 @@ def build_anthropic_kwargs(
     reasoning_config: Optional[dict[str, Any]], tool_choice: Optional[str] = None,
     is_oauth: bool = False, preserve_dots: bool = False, context_length: Optional[int] = None,
     base_url: str | None = None, fast_mode: bool = False, drop_context_1m_beta: bool = False,
+    context_editing: bool = False, context_editing_trigger_tokens: Optional[int] = None,
+    local_trigger_tokens: Optional[int] = None,
 ) -> dict[str, Any]:
     """Build kwargs for anthropic.messages.create(). ``max_tokens`` is the OUTPUT cap for one
     response; ``context_length`` is the TOTAL window (input + output). ``max_tokens=None`` uses the
@@ -743,13 +749,26 @@ def build_anthropic_kwargs(
     if _forbids_sampling_params(model):
         for key in ("temperature", "top_p", "top_k"):
             kwargs.pop(key, None)
-    # Fast mode: native Anthropic only — third-party providers reject the unknown beta/param and
-    # Anthropic scopes it to the Claude API (not Bedrock/Vertex/Foundry). Per-request extra_headers
-    # OVERRIDE the client-level anthropic-beta header, so rebuild the full beta list.
+    # Fast mode & server-side context editing: native Anthropic only — third-party providers reject
+    # unknown betas/params. Per-request extra_headers OVERRIDE the client-level anthropic-beta
+    # header, so compose the full beta list once.
+    extra_betas: list[str] = []
     if fast_mode and not _is_third_party_anthropic_endpoint(base_url) and _supports_fast_mode(model):
         kwargs.setdefault("extra_body", {})["speed"] = "fast"
+        extra_betas.append(_FAST_MODE_BETA)
+    if context_editing:
+        ce_payload = resolve_anthropic_context_editing_payload(
+            model=model,
+            base_url=base_url,
+            local_trigger_tokens=local_trigger_tokens,
+            trigger_tokens=context_editing_trigger_tokens,
+        )
+        if ce_payload is not None:
+            kwargs.setdefault("extra_body", {})["context_management"] = ce_payload
+            extra_betas.append(CONTEXT_EDITING_BETA)
+    if extra_betas:
         betas = _common_betas_for_base_url(base_url, drop_context_1m_beta=drop_context_1m_beta)
-        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + [_FAST_MODE_BETA])
+        kwargs["extra_headers"] = _beta_header(betas + (_OAUTH_ONLY_BETAS if is_oauth else []) + extra_betas)
     return kwargs
 
 
@@ -909,15 +928,31 @@ def create_anthropic_message(
     sanitize_anthropic_kwargs(api_kwargs, log_prefix=log_prefix)
     messages_api = getattr(client, "messages", None)
     stream_fn = getattr(messages_api, "stream", None)
-    if prefer_stream and callable(stream_fn):
-        try:
-            return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            if not _is_stream_unavailable_error(exc):
+
+    def _dispatch_once() -> Any:
+        if prefer_stream and callable(stream_fn):
+            try:
+                return _stream_final_message(stream_fn, api_kwargs, log_prefix, on_stream_event, on_response)
+            except TimeoutError:
                 raise
-            logger.debug(
-                "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
+            except Exception as exc:
+                if not _is_stream_unavailable_error(exc):
+                    raise
+                logger.debug(
+                    "%sAnthropic Messages stream unavailable; falling back to messages.create(): %s", log_prefix, exc
+                )
+        return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+
+    try:
+        return _dispatch_once()
+    except Exception as exc:
+        if is_context_editing_rejection(exc) and strip_context_editing_from_kwargs(api_kwargs):
+            endpoint = str(getattr(client, "base_url", "") or "")
+            mark_context_editing_refused(endpoint)
+            logger.warning(
+                "%sEndpoint rejected Anthropic context_management (%s); disabling for this process and retrying.",
+                log_prefix,
+                endpoint or "default",
             )
-    return messages_api.create(**{k: v for k, v in api_kwargs.items() if k != "stream"})
+            return _dispatch_once()
+        raise

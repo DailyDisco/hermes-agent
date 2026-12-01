@@ -750,6 +750,26 @@ def _build_result_entry(
         entry["missed_steer"] = _missed_steer
         _miss_note = ("[steer did not land — the subagent finished before it could " f"be delivered: {_missed_steer}]")
         entry["summary"] = f"{summary}\n\n{_miss_note}" if summary else _miss_note
+
+    raw_handed = getattr(child, "_delegate_handed_back", None) or []
+    if raw_handed:
+        entry["handed_back"] = [
+            {
+                "tool": str(item.get("tool") or "terminal"),
+                "command": redact_child_text(str(item.get("command") or ""), force=False)[:300],
+                "description": redact_child_text(str(item.get("description") or ""), force=False)[:200],
+            }
+            for item in raw_handed
+            if isinstance(item, dict)
+        ]
+        if entry["handed_back"]:
+            _handback_note = (
+                f"[APPROVAL HANDBACK: subagent hit {len(entry['handed_back'])} approval-gated "
+                "action(s) it could not auto-approve; review `handed_back` and ask the user for "
+                "approval before running in the parent session.]"
+            )
+            current_summary = entry.get("summary") or ""
+            entry["summary"] = f"{current_summary}\n\n{_handback_note}" if current_summary else _handback_note
     return entry
 
 
@@ -1011,12 +1031,21 @@ class _ChildRun:
         def _run_with_thread_capture():
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
+            from agent.subagents.config import collect_subagent_handbacks
             from agent.subagents.routes import child_profile_scope
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
-                return child.run_conversation(
-                    user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
-                )
+            with (
+                child_profile_scope(child),
+                delegated_child_context(str(getattr(child, "session_id", "") or "")),
+                collect_subagent_handbacks() as _handed_back,
+            ):
+                try:
+                    return child.run_conversation(
+                        user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                    )
+                finally:
+                    if _handed_back:
+                        child._delegate_handed_back = list(_handed_back)
 
         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.

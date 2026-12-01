@@ -449,6 +449,22 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    initiator_kind TEXT NOT NULL DEFAULT 'person',
+    initiator_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    rule TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_initiator ON audit_events(initiator_kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_tool ON audit_events(tool_name, created_at DESC);
 """
 
 SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"

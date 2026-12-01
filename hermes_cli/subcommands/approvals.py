@@ -57,6 +57,32 @@ def build_approvals_parser(subparsers, *, cmd_approvals: Callable) -> None:
         "--env-type", dest="env_type", default="local",
         help="Terminal backend type to evaluate against (default: local; "
         "isolated container backends like docker skip the guards)")
+    test_parser.add_argument(
+        "--tool-kind", dest="tool_kind",
+        choices=("terminal", "write-approval", "execute-code", "mcp"),
+        default="terminal",
+        help="Tool kind for what-if policy simulation "
+        "(default: terminal; also supports write-approval, execute-code, mcp)")
+    test_parser.add_argument(
+        "--gate-mode", dest="gate_mode", default=None,
+        help="Override write-approval gate mode (off, ask, locked) when "
+        "--tool-kind write-approval")
+    test_parser.add_argument(
+        "--unattended", dest="unattended", action="store_true", default=False,
+        help="Simulate unattended context (cron/gateway) when "
+        "--tool-kind write-approval")
+    test_parser.add_argument(
+        "--server", dest="server", default="unknown",
+        help="MCP server name when --tool-kind mcp")
+    test_parser.add_argument(
+        "--trusted", dest="trusted", action="store_true", default=False,
+        help="Mark MCP server as trusted when --tool-kind mcp")
+    test_parser.add_argument(
+        "--read-only-hint", dest="read_only_hint", action="store_true", default=False,
+        help="Declare MCP readOnlyHint=True when --tool-kind mcp")
+    test_parser.add_argument(
+        "--destructive-hint", dest="destructive_hint", action="store_true", default=False,
+        help="Declare MCP destructiveHint=True when --tool-kind mcp")
     add_json_flag(test_parser, "Emit machine-readable JSON instead of human-readable text")
     test_parser.add_argument(
         "command_words",

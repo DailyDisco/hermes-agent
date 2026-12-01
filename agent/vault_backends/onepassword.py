@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -26,6 +27,33 @@ from agent.vault_store import VaultItemMeta, normalize_origin
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 30.0
+_DEFAULT_PAUSE_AFTER_FAILURES = 5
+_DEFAULT_RATE_WINDOW_SECONDS = 60.0
+_DEFAULT_RATE_MAX_CALLS = 20
+
+
+class OnePasswordPausedError(RuntimeError):
+    """Raised when the 1Password backend circuit breaker is in ``Paused`` state."""
+
+
+def _positive_int(value, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _positive_float(value, default: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 class OnePasswordLoginBackend(LoginBackend):
@@ -40,6 +68,43 @@ class OnePasswordLoginBackend(LoginBackend):
         env_name = str(self.cfg.get("service_account_token_env") or "OP_SERVICE_ACCOUNT_TOKEN")
         self._service_token = get_secret(env_name, "") or ""
         self._item_vaults: dict[str, str] = {}  # item id -> vault id from the latest ``item list``
+        self._paused = False
+        self._pause_reason = ""
+        self._paused_at: Optional[float] = None
+        self._consecutive_failures = 0
+        self._call_timestamps: list[float] = []
+        self._pause_after_failures = _positive_int(
+            self.cfg.get("pause_after_failures"), _DEFAULT_PAUSE_AFTER_FAILURES
+        )
+        self._rate_max_calls = _positive_int(
+            self.cfg.get("rate_limit_calls"), _DEFAULT_RATE_MAX_CALLS
+        )
+        self._rate_window_seconds = _positive_float(
+            self.cfg.get("rate_limit_window_seconds"), _DEFAULT_RATE_WINDOW_SECONDS
+        )
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def pause_reason(self) -> str:
+        return self._pause_reason
+
+    def pause(self, reason: str) -> None:
+        """Trip the circuit breaker into ``Paused`` state until ``resume()`` is called."""
+        self._paused = True
+        self._pause_reason = str(reason or "circuit breaker tripped")
+        self._paused_at = time.monotonic()
+        logger.warning("1Password backend paused: %s", self._pause_reason)
+
+    def resume(self) -> None:
+        """Explicitly clear ``Paused`` state and reset abuse counters."""
+        self._paused = False
+        self._pause_reason = ""
+        self._paused_at = None
+        self._consecutive_failures = 0
+        self._call_timestamps.clear()
 
     # ── auth ────────────────────────────────────────────────────────────────
 
@@ -89,9 +154,26 @@ class OnePasswordLoginBackend(LoginBackend):
             raise RuntimeError("1Password was locked while unlocking; try again")
 
     def _run(self, *args: str) -> str:
+        if self._paused:
+            raise OnePasswordPausedError(
+                f"1Password backend is paused ({self._pause_reason}); call resume() to re-enable."
+            )
         token = None if self._service_token else _unlock.get_session_token(self.name)
         if not self._service_token and not token:
             raise UnlockRequired(self)
+        now = time.monotonic()
+        cutoff = now - self._rate_window_seconds
+        self._call_timestamps = [ts for ts in self._call_timestamps if ts >= cutoff]
+        if len(self._call_timestamps) >= self._rate_max_calls:
+            self.pause(
+                f"burst rate limit exceeded ({self._rate_max_calls} calls in "
+                f"{self._rate_window_seconds:g}s)"
+            )
+            raise OnePasswordPausedError(
+                f"1Password backend is paused ({self._pause_reason}); call resume() to re-enable."
+            )
+        self._call_timestamps.append(now)
+
         proc = run_cli([str(self._op()), *args], env=self._env(token), timeout=_TIMEOUT, label="op",
                        timeout_message="op timed out", stdin=subprocess.DEVNULL)
         if proc.returncode != 0:
@@ -101,7 +183,14 @@ class OnePasswordLoginBackend(LoginBackend):
             if not self._service_token and any(w in err.lower() for w in ("session", "sign in", "not signed in")):
                 _unlock.lock(self.name)
                 raise UnlockRequired(self)
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._pause_after_failures:
+                self.pause(f"{self._consecutive_failures} consecutive op failures: {err[:120]}")
+                raise OnePasswordPausedError(
+                    f"1Password backend is paused ({self._pause_reason}); call resume() to re-enable."
+                )
             raise RuntimeError(f"op failed: {err[:200]}")
+        self._consecutive_failures = 0
         return proc.stdout or ""
 
     # ── backend contract ───────────────────────────────────────────────────

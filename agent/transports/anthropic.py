@@ -33,6 +33,7 @@ def _unprefix_oauth_tool_name(name: str, offered: Collection[str] = ()) -> str:
 _BUILD_KWARG_DEFAULTS = {
     "max_tokens": 16384, "reasoning_config": None, "tool_choice": None, "is_oauth": False, "preserve_dots": False,
     "context_length": None, "base_url": None, "fast_mode": False, "drop_context_1m_beta": False,
+    "context_editing": False, "context_editing_trigger_tokens": None, "local_trigger_tokens": None,
 }
 
 

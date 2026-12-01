@@ -137,29 +137,75 @@ def evaluate_command(command: str, env_type: str = "local") -> dict:
 
 
 def _render_text(verdict: dict) -> None:
-    print(f"command : {verdict['command']}")
-    print(f"env-type: {verdict['env_type']}")
+    if "command" in verdict:
+        print(f"command : {verdict['command']}")
+        print(f"env-type: {verdict['env_type']}")
+    else:
+        print(f"tool-kind: {verdict.get('tool_kind', 'unknown')}")
+        if verdict.get("target"):
+            print(f"target   : {verdict['target']}")
+        if verdict.get("server_name"):
+            print(f"server   : {verdict['server_name']}")
+        if verdict.get("tool_name"):
+            print(f"tool     : {verdict['tool_name']}")
+        if verdict.get("tier"):
+            print(f"tier     : {verdict['tier']}")
     print(f"verdict : {verdict['verdict']}  (exit {verdict['exit_code']})")
-    if verdict["rule"]:
+    if verdict.get("rule"):
         print(f"rule    : {verdict['rule']}")
-    if verdict["detail"]:
+    if verdict.get("detail"):
         print(f"detail  : {verdict['detail']}")
-    print("normalized trace (variants the detectors evaluated):")
-    for v in verdict["normalized_variants"]:
-        print(f"  - {v}")
+    if "normalized_variants" in verdict:
+        print("normalized trace (variants the detectors evaluated):")
+        for v in verdict["normalized_variants"]:
+            print(f"  - {v}")
 
 
 def approvals_test_command(args) -> int:
     """Handle ``hermes approvals test <command...>``. Returns the exit code."""
+    tool_kind = getattr(args, "tool_kind", None) or "terminal"
     words = list(getattr(args, "command_words", None) or [])
     # argparse REMAINDER keeps a leading "--" separator; it is not part of the command.
     if words and words[0] == "--":
         words = words[1:]
-    if not words:
-        print("usage: hermes approvals test [--env-type TYPE] [--json] -- <command...>")
+
+    if tool_kind == "terminal":
+        if not words:
+            print("usage: hermes approvals test [--env-type TYPE] [--json] -- <command...>")
+            return EXIT_USAGE
+        verdict = evaluate_command(
+            " ".join(words), env_type=getattr(args, "env_type", None) or "local"
+        )
+    elif tool_kind == "write-approval":
+        target = " ".join(words).strip() or "skills"
+        verdict = evaluate_write_approval(
+            target,
+            gate_mode=getattr(args, "gate_mode", None),
+            is_unattended=bool(getattr(args, "unattended", False)),
+        )
+    elif tool_kind == "execute-code":
+        if not words:
+            print("usage: hermes approvals test --tool-kind execute-code [--json] -- <code>")
+            return EXIT_USAGE
+        verdict = evaluate_execute_code(" ".join(words))
+    elif tool_kind == "mcp":
+        if not words:
+            print(
+                "usage: hermes approvals test --tool-kind mcp --server NAME "
+                "[--trusted] [--read-only-hint] [--destructive-hint] [--json] -- <tool_name>"
+            )
+            return EXIT_USAGE
+        verdict = evaluate_mcp_tool(
+            getattr(args, "server", None) or "unknown",
+            " ".join(words),
+            trusted=bool(getattr(args, "trusted", False)),
+            read_only_hint=True if getattr(args, "read_only_hint", False) else None,
+            destructive_hint=True if getattr(args, "destructive_hint", False) else None,
+        )
+    else:
+        print(f"unknown tool-kind: {tool_kind}")
         return EXIT_USAGE
 
-    verdict = evaluate_command(" ".join(words), env_type=getattr(args, "env_type", None) or "local")
     if getattr(args, "json", False):
         print(json.dumps(verdict, indent=2))
     else:

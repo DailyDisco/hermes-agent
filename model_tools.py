@@ -32,6 +32,27 @@ from tools.todo_tool import TODO_LEGACY_ALIASES, TODO_SCHEMA
 
 logger = logging.getLogger(__name__)
 
+# OpenAI Chat Completions rejects tool arrays exceeding 128 entries (array_above_max_length).
+MODEL_TOOL_LIMIT = 128
+
+
+def warn_if_over_model_tool_limit(tool_defs: list[dict[str, Any]], *, quiet_mode: bool = False) -> bool:
+    """Warn if resolved tool definitions exceed MODEL_TOOL_LIMIT without dropping tools."""
+    if len(tool_defs) <= MODEL_TOOL_LIMIT:
+        return False
+    logger.warning(
+        "Resolved %d tool definitions (exceeds MODEL_TOOL_LIMIT=%d); providers such as OpenAI reject "
+        ">128 tools with 400 array_above_max_length. Enable tool_search or narrow enabled toolsets/MCP servers.",
+        len(tool_defs),
+        MODEL_TOOL_LIMIT,
+    )
+    if not quiet_mode:
+        print(
+            f"⚠️  {len(tool_defs)} tools enabled (limit {MODEL_TOOL_LIMIT}); "
+            "enable tool_search or disable unused toolsets/MCP servers."
+        )
+    return True
+
 _post_tool_call_hook_suppressed: ContextVar[bool] = ContextVar("post_tool_call_hook_suppressed", default=False)
 
 
@@ -403,7 +424,9 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     from tools.context import hosted_tool_refusal
     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
     # rest would only earn refusals.
-    return [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
+    result = [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
+    warn_if_over_model_tool_limit(result, quiet_mode=quiet_mode)
+    return result
 
 
 def _active_model_config() -> tuple[str, dict[str, Any]]:

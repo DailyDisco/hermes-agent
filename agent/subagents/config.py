@@ -35,8 +35,32 @@ DEFAULT_CHILD_TIMEOUT: Optional[float] = None
 # callback via ThreadPoolExecutor(initializer=...): deny by default, approve when
 # delegation.subagent_auto_approve is true. Both warn for audit. Gateway sessions
 # are unaffected (they resolve approvals via approval/gate.py's per-session queue).
+_subagent_handed_back_var: ContextVar[Optional[list[dict[str, str]]]] = ContextVar(
+    "_subagent_handed_back", default=None
+)
+
+
+@contextmanager
+def collect_subagent_handbacks() -> Iterator[list[dict[str, str]]]:
+    """Collect approval-gated actions encountered by a subagent worker thread."""
+    bucket: list[dict[str, str]] = []
+    token = _subagent_handed_back_var.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _subagent_handed_back_var.reset(token)
+
+
 def _subagent_auto_deny(command: str, description: str, **kwargs) -> str:
-    """Auto-deny (safe default): returns 'deny' so the child sees a recoverable refusal."""
+    """Auto-deny (safe default): returns 'deny' so the child sees a recoverable refusal,
+    and records a structured handback entry when running inside ``collect_subagent_handbacks``."""
+    bucket = _subagent_handed_back_var.get()
+    if bucket is not None:
+        bucket.append({
+            "tool": str(kwargs.get("tool") or "terminal"),
+            "command": str(command),
+            "description": str(description),
+        })
     logger.warning(
         "Subagent auto-denied dangerous command: %s (%s). Set delegation.subagent_auto_approve: true to allow.",
         command, description,

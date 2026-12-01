@@ -165,3 +165,11 @@ def approvals_test_command(args) -> int:
     else:
         _render_text(verdict)
     return verdict["exit_code"]
+
+
+from hermes_cli.approvals_what_if import (
+    evaluate_execute_code,
+    evaluate_mcp_tool,
+    evaluate_write_approval,
+    explain_audit_event,
+)

@@ -227,6 +227,17 @@ def assemble_api_request(
 
     _empty_retry_suffix = add_empty_response_retry_hint(agent, api_messages)
 
+    _overflow_stage = int(getattr(agent, "_overflow_stage", 0) or 0)
+    if _overflow_stage > 0:
+        from agent.context_room import build_stage_view
+
+        api_messages = build_stage_view(
+            api_messages,
+            stage=_overflow_stage,
+            clears_on_server=False,
+            protected_start_idx=getattr(agent, "_current_tool_loop_start", None),
+        )
+
     # No send-time pad loop here: ``repair_empty_non_final_messages`` (inside
     # ``_sanitize_api_messages``) is the single owner of empty-turn repair.
 

@@ -9,7 +9,10 @@ current policy without executing tools or mutating state.
 from __future__ import annotations
 
 import importlib
+import logging
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 EXIT_ALLOW = 0
 EXIT_ASK = 2
@@ -38,8 +41,8 @@ def _resolve_write_gate_mode(target: str, gate_mode: Optional[str]) -> str:
                     mode = cfg.get(target) or cfg.get("mode")
                     if isinstance(mode, str) and mode.strip():
                         return mode.strip().lower()
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                logger.debug("Failed to load write approval config: %s", exc)
     return "ask"
 
 
@@ -110,8 +113,8 @@ def evaluate_execute_code(code: str) -> dict[str, Any]:
                         "rule": "execute-code-guard",
                         "detail": reason or "execute_code guard flagged risky subprocess/network/secret access.",
                     }
-        except Exception:
-            pass
+        except (ValueError, TypeError, AttributeError, RuntimeError) as exc:
+            logger.debug("execute_code guard check failed: %s", exc)
     return {
         "tool_kind": "execute_code",
         "verdict": "allow",

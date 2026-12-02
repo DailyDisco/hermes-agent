@@ -161,6 +161,60 @@ def _render_text(verdict: dict) -> None:
             print(f"  - {v}")
 
 
+def _eval_terminal(words: list[str], args) -> tuple[dict | None, str | None]:
+    if not words:
+        return None, "usage: hermes approvals test [--env-type TYPE] [--json] -- <command...>"
+    return (
+        evaluate_command(" ".join(words), env_type=getattr(args, "env_type", None) or "local"),
+        None,
+    )
+
+
+def _eval_write_approval(words: list[str], args) -> tuple[dict | None, str | None]:
+    target = " ".join(words).strip() or "skills"
+    return (
+        evaluate_write_approval(
+            target,
+            gate_mode=getattr(args, "gate_mode", None),
+            is_unattended=bool(getattr(args, "unattended", False)),
+        ),
+        None,
+    )
+
+
+def _eval_execute_code(words: list[str], _args) -> tuple[dict | None, str | None]:
+    if not words:
+        return None, "usage: hermes approvals test --tool-kind execute-code [--json] -- <code>"
+    return evaluate_execute_code(" ".join(words)), None
+
+
+def _eval_mcp(words: list[str], args) -> tuple[dict | None, str | None]:
+    if not words:
+        return (
+            None,
+            "usage: hermes approvals test --tool-kind mcp --server NAME "
+            "[--trusted] [--read-only-hint] [--destructive-hint] [--json] -- <tool_name>",
+        )
+    return (
+        evaluate_mcp_tool(
+            getattr(args, "server", None) or "unknown",
+            " ".join(words),
+            trusted=bool(getattr(args, "trusted", False)),
+            read_only_hint=True if getattr(args, "read_only_hint", False) else None,
+            destructive_hint=True if getattr(args, "destructive_hint", False) else None,
+        ),
+        None,
+    )
+
+
+_TOOL_KIND_DISPATCH = {
+    "terminal": _eval_terminal,
+    "write-approval": _eval_write_approval,
+    "execute-code": _eval_execute_code,
+    "mcp": _eval_mcp,
+}
+
+
 def approvals_test_command(args) -> int:
     """Handle ``hermes approvals test <command...>``. Returns the exit code."""
     tool_kind = getattr(args, "tool_kind", None) or "terminal"
@@ -169,41 +223,14 @@ def approvals_test_command(args) -> int:
     if words and words[0] == "--":
         words = words[1:]
 
-    if tool_kind == "terminal":
-        if not words:
-            print("usage: hermes approvals test [--env-type TYPE] [--json] -- <command...>")
-            return EXIT_USAGE
-        verdict = evaluate_command(
-            " ".join(words), env_type=getattr(args, "env_type", None) or "local"
-        )
-    elif tool_kind == "write-approval":
-        target = " ".join(words).strip() or "skills"
-        verdict = evaluate_write_approval(
-            target,
-            gate_mode=getattr(args, "gate_mode", None),
-            is_unattended=bool(getattr(args, "unattended", False)),
-        )
-    elif tool_kind == "execute-code":
-        if not words:
-            print("usage: hermes approvals test --tool-kind execute-code [--json] -- <code>")
-            return EXIT_USAGE
-        verdict = evaluate_execute_code(" ".join(words))
-    elif tool_kind == "mcp":
-        if not words:
-            print(
-                "usage: hermes approvals test --tool-kind mcp --server NAME "
-                "[--trusted] [--read-only-hint] [--destructive-hint] [--json] -- <tool_name>"
-            )
-            return EXIT_USAGE
-        verdict = evaluate_mcp_tool(
-            getattr(args, "server", None) or "unknown",
-            " ".join(words),
-            trusted=bool(getattr(args, "trusted", False)),
-            read_only_hint=True if getattr(args, "read_only_hint", False) else None,
-            destructive_hint=True if getattr(args, "destructive_hint", False) else None,
-        )
-    else:
+    handler = _TOOL_KIND_DISPATCH.get(tool_kind)
+    if handler is None:
         print(f"unknown tool-kind: {tool_kind}")
+        return EXIT_USAGE
+
+    verdict, usage_msg = handler(words, args)
+    if usage_msg is not None or verdict is None:
+        print(usage_msg or "usage: hermes approvals test -- <command...>")
         return EXIT_USAGE
 
     if getattr(args, "json", False):

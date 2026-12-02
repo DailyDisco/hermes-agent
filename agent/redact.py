@@ -15,7 +15,7 @@ from urllib.parse import unquote_plus
 
 # Shared with agent/file_safety's read-block list so the two defenses can't
 # drift: a blocked file_tools read that falls back to ``cat`` is still caught.
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
+from agent.file_safety import HOME_CREDENTIAL_FILES, _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
 from agent.redact_command_segments import _command_segments
 from agent.redact_connstr import _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
@@ -37,18 +37,8 @@ from agent.redact_pattern_shape import _pattern_structure
 from agent.redact_secret_sources import redact_secret_source_values
 from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
-from agent.redact_vault_values import (  # re-exported: callers import these from agent.redact
-    clear_vault_redaction_values,
-    redact_registered_vault_values,
-    register_vault_redaction_value,
-)
-from agent.redact_transcript import (  # re-exported: transcript, Luhn card, OAuth state helpers
-    luhn_valid,
-    redact_oauth_state_in_url,
-    scrub_card_numbers,
-    scrub_transcript,
-)
-from agent.file_safety import HOME_CREDENTIAL_FILES
+from agent.redact_vault_values import clear_vault_redaction_values, redact_registered_vault_values, register_vault_redaction_value  # re-exported: callers import these from agent.redact
+from agent.redact_transcript import luhn_valid, redact_oauth_state_in_url, scrub_card_numbers, scrub_transcript  # re-exported: transcript, Luhn card, OAuth state helpers
 
 logger = logging.getLogger(__name__)
 
@@ -1658,7 +1648,6 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
 
     if not code_file:
         text = scrub_card_numbers(text, strict_iin_for_unspaced=True)
-
     return text
 
 

@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+from agent.redact import _redact_enabled, scrub_transcript
 from hermes_constants import is_termux as _is_termux_environment
 from hermes_platform.host.runtime import is_wsl
 from speech.voice_mode_transcript import _voice_config, is_voice_stop_phrase, is_whisper_hallucination
@@ -968,12 +969,10 @@ def transcribe_recording(wav_path: str, model: Optional[str] = None) -> dict[str
     if result.get("success"):
         raw_transcript = result.get("transcript", "")
         if is_whisper_hallucination(raw_transcript) and not is_voice_stop_phrase(raw_transcript):
-            from agent.redact import _redact_enabled, scrub_transcript
             logged = scrub_transcript(raw_transcript) if _redact_enabled() else raw_transcript
             logger.info("Filtered Whisper hallucination: %r", logged)
             return {"success": True, "transcript": "", "filtered": True}
         if raw_transcript and not is_voice_stop_phrase(raw_transcript):
-            from agent.redact import _redact_enabled, scrub_transcript
             if _redact_enabled():
                 result = {**result, "transcript": scrub_transcript(raw_transcript)}
     # no_speech = heard no words, not a failure: re-listen quietly instead of

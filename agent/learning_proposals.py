@@ -92,10 +92,9 @@ def _redact(text: str) -> str:
         return ""
     try:
         from agent.redact import redact_sensitive_text
-
-        return redact_sensitive_text(value)
-    except Exception:
+    except ImportError:
         return _FALLBACK_SECRET_RE.sub("[REDACTED]", value)
+    return redact_sensitive_text(value)
 
 
 def _redact_evidence(ev: LearningEvidence) -> LearningEvidence:

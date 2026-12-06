@@ -118,6 +118,19 @@ def cmd_resume(args):
 
 def cmd_pause(args):
     cfg, store, emitter = build_context()
+    # Task guardrail: a manual pause must never act on a unit outside the
+    # configured allowlist, and must refuse clearly when systemctl is
+    # unreachable for the unit's scope.
+    from config import unit_settings
+    from guards import is_watched, privileges_error
+    if not is_watched(cfg, args.unit):
+        print(f"refusing: unit {args.unit} is not in the configured allowlist "
+              "([watch].units minus [ignore].units)", file=sys.stderr)
+        return 2
+    refusal = privileges_error(unit_settings(cfg, args.unit).get("scope", "user"))
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 2
     result = pause_unit(store, cfg, emitter, args.unit)
     if result.get("tripped"):
         print(f"paused {args.unit} (open_event_id={result.get('open_event_id')}, "

@@ -5,8 +5,12 @@ scheduler* (next_run_at, state, run counters...). Callers merging an authored st
 into a live one (profile distributions) import this rather than duplicating the list.
 """
 from typing import Any, Dict
+from cron.job_fallback import normalize_job_fallback_providers
 
-from cron.jobs import _apply_schedule_update, _jobs_lock, is_job_runnable, load_jobs, parse_schedule, save_jobs
+from cron.jobs import (
+    _apply_schedule_update, _jobs_lock, is_job_runnable, load_jobs, parse_schedule,
+    save_jobs, _normalize_max_prompt_tokens,
+)
 from cron.jobs_time import normalize_timezone, prune_inherited_knobs
 from cron.quota_hold import clear_state as _clear_quota_hold
 from hermes_time import now as _hermes_now
@@ -17,6 +21,7 @@ JOB_DEFINITION_FIELDS = frozenset({
     "schedule", "schedule_display", "deliver", "origin", "enabled_toolsets",
     "workdir", "attach_to_session", "reasoning_effort", "failure_deliver",
     "timezone", "grace_minutes", "catch_up", "wrap_response",
+    "fallback_providers", "max_prompt_tokens", "retry_policy",
 })
 
 
@@ -27,6 +32,13 @@ def merge_job_definition(local: dict[str, Any], authored: dict[str, Any]) -> dic
     past one-shot for a live job)."""
     merged = {key: value for key, value in local.items() if key not in JOB_DEFINITION_FIELDS}
     merged.update((key, authored[key]) for key in JOB_DEFINITION_FIELDS if key in authored)
+    if "fallback_providers" in merged:
+        merged["fallback_providers"] = normalize_job_fallback_providers(merged["fallback_providers"])
+    if "retry_policy" in merged:
+        from cron.retry_policy import normalize_retry_policy
+        merged["retry_policy"] = normalize_retry_policy(merged["retry_policy"])
+    if "max_prompt_tokens" in merged:
+        merged["max_prompt_tokens"] = _normalize_max_prompt_tokens(merged["max_prompt_tokens"])
     merged["repeat"] = {
         "completed": (local.get("repeat") or {}).get("completed", 0),
         "times": (authored.get("repeat") or {}).get("times"),

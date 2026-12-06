@@ -68,6 +68,26 @@ _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
 # provider again (memory/swap exhaustion on constrained hosts). Rate-limit /
 # billing reasons keep their own longer cooldown.
 _FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+# Safety clamp for the cron retry_policy's flat per-class backoff (see try_activate_fallback).
+_RETRY_BACKOFF_CAP_S = 60.0
+
+
+def _record_attempt_switch(agent, reason, old_model, old_provider, fb_model, fb_provider) -> None:
+    """Per-attempt audit hook (cron retry_policy): notify the fire's audit writer that the rung
+    that just failed is done and the next one started. Never raises into the fallback walk."""
+    cb = getattr(agent, "_attempt_audit_cb", None)
+    if not callable(cb):
+        return
+    try:
+        cb({
+            "event": "fallback_switch",
+            "from_model": old_model, "from_provider": old_provider,
+            "to_model": fb_model, "to_provider": fb_provider,
+            "reason": getattr(reason, "value", None),
+            "prompt_tokens": getattr(agent, "session_prompt_tokens", None),
+        })
+    except Exception:
+        logger.debug("Attempt-audit callback failed", exc_info=True)
 
 # Streaming 5xx unmask probe: one non-streaming re-issue per this window. Covers the
 # outer retry loop (up to ~3 attempts x backoff, well under 60s) so an outage doesn't
@@ -1861,6 +1881,18 @@ def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:
     short cooldown so next turn's restore_primary_runtime stays gated instead of replaying the whole
     context across every provider again."""
     from agent.fallback_cooldown import _RATE_LIMIT_FAILOVER_REASONS
+    cb = getattr(agent, "_attempt_audit_cb", None)
+    if callable(cb):
+        try:
+            cb({
+                "event": "chain_exhausted",
+                "from_model": getattr(agent, "model", None),
+                "from_provider": getattr(agent, "provider", None),
+                "reason": getattr(reason, "value", None),
+                "prompt_tokens": getattr(agent, "session_prompt_tokens", None),
+            })
+        except Exception:
+            logger.debug("Attempt-audit callback failed", exc_info=True)
     if agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS:
         agent._rate_limited_until = max(
             getattr(agent, "_rate_limited_until", 0) or 0, time.monotonic() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
@@ -1988,11 +2020,24 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
     construction goes through resolve_provider_client (no duplicated provider→key mappings)."""
+    # Scoped callers can authorize outages only; ordinary callers retain the existing policy.
+    allowed = getattr(agent, "_fallback_allowed_reasons", None)
+    if isinstance(allowed, (set, frozenset)) and getattr(reason, "value", None) not in allowed:
+        return False
     from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
     from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    # Config-driven per-class backoff (cron retry_policy): flat pre-switch sleep when the policy
+    # set one for this failure class, capped so a bad value cannot stall a fire. rate_limit
+    # defaults to 0 — the runtime's own cooldown/deferral machinery already backs that class off.
+    _retry_backoff = getattr(agent, "_retry_backoff_seconds", None)
+    if (isinstance(_retry_backoff, dict) and _retry_backoff
+            and agent._fallback_index < len(agent._fallback_chain)):
+        _backoff_s = _retry_backoff.get(getattr(reason, "value", None) or "")
+        if isinstance(_backoff_s, (int, float)) and not isinstance(_backoff_s, bool) and _backoff_s > 0:
+            time.sleep(min(float(_backoff_s), _RETRY_BACKOFF_CAP_S))
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             return _fallback_chain_exhausted(agent, reason)
@@ -2030,6 +2075,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             agent._provider_fallback_active = True
             agent._provider_fallback_route = (str(fb_model), str(fb_provider))
             _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb_provider)
+            _record_attempt_switch(agent, reason, old_model, old_provider, fb_model, fb_provider)
             from hermes_cli.observability.shared_metrics_events import record_fallback
             record_fallback(from_provider=old_provider, to_provider=fb_provider, reason=reason)
             # The stale-call streak measured the OLD provider; carrying it over would

@@ -41,6 +41,7 @@ from cron.jobs_normalize import (
     _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time
+from cron.job_fallback import normalize_job_fallback_providers
 from cron.scheduler_ownership import _claim_owner_is_dead
 from cron import extra_fire, jobs_error_text, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
@@ -1659,6 +1660,38 @@ def _activate_job_record(job: dict[str, Any]) -> None:
     job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None)
 
 
+DEFAULT_MAX_PROMPT_TOKENS = 500_000
+
+
+def _normalize_max_prompt_tokens(value: Any) -> int:
+    """Per-job prompt-token budget: absent means the global default (500,000); a bool is never a
+    token count; ints must be positive; a string that parses as an exact integer is coerced then
+    validated; anything else raises (it would silently reset the budget at the door otherwise)."""
+    if value is None:
+        return DEFAULT_MAX_PROMPT_TOKENS
+    if isinstance(value, bool):
+        raise ValueError(
+            f"max_prompt_tokens must be a positive integer of tokens, not a boolean ({value!r}).")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return DEFAULT_MAX_PROMPT_TOKENS
+        if not text.lstrip("+-").isdigit():
+            raise ValueError(
+                f"max_prompt_tokens must be a positive integer of tokens, not {value!r}.")
+        value = int(text)
+    if isinstance(value, float):
+        raise ValueError(
+            f"max_prompt_tokens must be a positive integer of tokens, not {value!r}.")
+    if not isinstance(value, int):
+        raise ValueError(
+            f"max_prompt_tokens must be a positive integer of tokens, not {value!r}.")
+    if value <= 0:
+        raise ValueError(
+            f"max_prompt_tokens must be a positive integer of tokens, not {value!r}.")
+    return value
+
+
 def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
     """Workdir -> absolute path, or None when empty. ``~`` expands; relative paths are rejected
     (cron runs detached from any cwd); must be an existing dir now but is deliberately NOT
@@ -1715,6 +1748,12 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
+def _normalize_retry_policy(value: Any) -> Any:
+    """Validate an authored retry_policy at the door; None = absent (legacy behavior)."""
+    from cron.retry_policy import normalize_retry_policy
+    return normalize_retry_policy(value)
+
+
 _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
@@ -1732,6 +1771,9 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "fallback_providers": normalize_job_fallback_providers,
+    "max_prompt_tokens": _normalize_max_prompt_tokens,
+    "retry_policy": _normalize_retry_policy,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1747,6 +1789,9 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "grace_minutes": jobs_time.normalize_grace_minutes,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "fallback_providers": normalize_job_fallback_providers,
+    "max_prompt_tokens": _normalize_max_prompt_tokens,
+    "retry_policy": _normalize_retry_policy,
 }
 
 
@@ -1802,6 +1847,9 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    fallback_providers: Optional[list[dict[str, str]]] = None,
+    max_prompt_tokens: Optional[int] = None,
+    retry_policy: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1814,7 +1862,9 @@ def create_job(
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
     (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
     wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
-    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it."""
+    (0 = never catch up). wrap_response: None inherits cron.wrap_response, a bool overrides it.
+    max_prompt_tokens: per-job accumulated-prompt-token budget (positive int, default 500000);
+    validated as a positive non-bool integer at the door — None means the default."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1906,6 +1956,9 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        ("fallback_providers", f["fallback_providers"]),
+        ("max_prompt_tokens", f["max_prompt_tokens"]),
+        ("retry_policy", f["retry_policy"]),
     ):
         if value is not None:
             job[key] = value

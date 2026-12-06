@@ -286,7 +286,10 @@ _CRON_HINT = (
     "the task now. NEVER create or update a cron job because of "
     "recurring or future-schedule language in the task prompt below; "
     "treat phrasing like \"each Monday\" or \"every day at 9\" as "
-    "context for this run, not as a request to schedule another job.]\n\n"
+    "context for this run, not as a request to schedule another job. "
+    "UNATTENDED: Nobody is watching this run, and nobody can answer a "
+    "question until it ends — complete the task autonomously or report "
+    "what blocked you.]\n\n"
 )
 
 
@@ -331,8 +334,10 @@ def _build_job_prompt(
     if runtime_data_prompt:
         prompt = f"{prompt}\n\n## Run Context\n{runtime_data_prompt}"
         has_injected_data = True
+    job_prompt_block = prompt  # user prompt (+ per-run Run Context), verbatim
 
     script_path = job.get("script")
+    script_block = ""
     if script_path:
         success, script_output = (
             prerun_script if prerun_script is not None
@@ -347,10 +352,34 @@ def _build_job_prompt(
             if success
             else ("Script Error", "The data-collection script failed. Report this to the user.")
         )
-        prompt = _prepend_context_block(prompt, heading, intro, script_output)
+        # Captured as one budget section; _prepend_context_block("", ...) is the
+        # exact block the legacy prepend produced (byte-identical).
+        script_block = _prepend_context_block("", heading, intro, script_output)
+        prompt = script_block + prompt
         has_injected_data = True
 
-    prompt, _ctx_injected = _inject_context_from(job, prompt)
+    # Concrete trim (t_8b2de70e): opt-in cap of history to the most recent K
+    # context_from entries; the skipped count stays visible as a marker.
+    context_from_ids = job.get("context_from")
+    max_ctx_entries = job.get("context_from_max_entries")
+    context_cap_note = ""
+    if (isinstance(context_from_ids, list) and isinstance(max_ctx_entries, int)
+            and not isinstance(max_ctx_entries, bool)
+            and max_ctx_entries >= 0 and len(context_from_ids) > max_ctx_entries):
+        context_cap_note = (
+            f"[... prompt-budget: context_from capped to {max_ctx_entries} of "
+            f"{len(context_from_ids)} entries "
+            f"({len(context_from_ids) - max_ctx_entries} older run outputs omitted) ...]"
+        )
+        job = {**job, "context_from": context_from_ids[:max_ctx_entries]}
+    # Blocks captured as one budget section; _inject_context_from only prepends
+    # and never inspects the prompt argument, so capturing against "" and
+    # concatenating afterwards is byte-identical to the legacy prepend.
+    context_blocks, _ctx_injected = _inject_context_from(job, "")
+    if context_cap_note:
+        context_blocks = context_cap_note + "\n\n" + context_blocks
+        has_injected_data = True
+    prompt = context_blocks + prompt
     has_injected_data = has_injected_data or _ctx_injected
 
     # Durable per-job notepad; empty renders as "" so unused → byte-identical prompt.
@@ -360,7 +389,37 @@ def _build_job_prompt(
         prompt = f"{notepad_section}{prompt}"
         has_injected_data = True
 
-    prompt = _CRON_HINT + _run_time_line(job) + prompt
+    cron_hint_block = _CRON_HINT + _run_time_line(job)
+    prompt = cron_hint_block + prompt
+    from cron.routine_checklist import checklist_closure_note, routine_parts
+
+    closure_note = checklist_closure_note(routine_parts(user_prompt))
+    closure_block = ""
+    if closure_note:
+        closure_block = f"\n\n{closure_note}"
+        prompt = f"{prompt}{closure_block}"
+
+    # ---- Single token-budget enforcement point (t_8b2de70e) ----
+    # Sections declare a priority + max budget fraction; the assembler fills
+    # from highest priority down and truncates the rest with visible markers.
+    # Declaration order = structural order of the assembled prompt (top to
+    # bottom); priority decides who keeps budget when the cap binds. Under a
+    # non-binding budget the join is byte-identical to the legacy
+    # concatenation above (prompt-cache / drift safety).
+    from cron.prompt_sections import (
+        PromptSection, assemble_prompt_sections, resolve_prompt_budget,
+    )
+    sections = [
+        PromptSection("cron_hint", 100, cron_hint_block, max_fraction=0.05),
+        PromptSection("notepad", 60, notepad_section, max_fraction=0.10),
+        PromptSection("context_from", 70, context_blocks, max_fraction=0.20),
+        PromptSection("script_output", 85, script_block, max_fraction=0.30),
+        PromptSection("job_prompt", 95, job_prompt_block, max_fraction=0.25),
+        PromptSection("closure_note", 50, closure_block, max_fraction=0.05),
+    ]
+    prompt, _budget_report = assemble_prompt_sections(
+        sections, resolve_prompt_budget(job), job_label=str(job.get("id") or "?"),
+    )
     skill_names = _job_skill_names(job)
     if not skill_names:
         return _scan_assembled_cron_prompt(

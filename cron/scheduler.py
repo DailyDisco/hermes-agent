@@ -43,6 +43,7 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.job_fallback import PROVIDER_UNAVAILABLE_REASONS, normalize_job_fallback_providers
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
@@ -102,13 +103,18 @@ def _job_route_pinned(job: dict) -> bool:
 def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     """The fallback chain this job may walk, at credential resolution AND mid-run (#100437).
 
-    A pinned job never borrows the global ``fallback_providers`` chain, the same rule a pinned
-    ``delegate_task`` child follows (``scoped_fallback_chain``): a chain entry is a different
-    provider and usually a different model, which is exactly what the pin ruled out. Same-provider
-    credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
+    A pinned job can use its explicitly declared routes, never the global chain. Validate stored
+    declarations too: malformed hand-edited jobs must not silently inherit a different provider.
+    A config-driven ``retry_policy`` ladder (cron/retry_policy.py) replaces the derived chain
+    when active; without one the legacy derivation is unchanged.
     """
+    from cron.retry_policy import resolve_policy
+    policy = resolve_policy(job, cfg)
+    if policy is not None:
+        return policy["chain"] or None
     return scoped_fallback_chain(
-        get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
+        get_fallback_chain(cfg), normalize_job_fallback_providers(job.get("fallback_providers")),
+        pinned=_job_route_pinned(job), owner="cron job")
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
@@ -116,6 +122,13 @@ def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
     failed too" vs "none configured" (most installs). Fails open to "the backups failed too" if
     config can't be read — never crash delivery.
     """
+    if job is not None and job.get("fallback_providers") is not None:
+        try:
+            chain = _job_fallback_chain(job, {})
+        except ValueError:
+            return "This job's fallback_providers configuration is invalid; no backup was used."
+        return ("No backup provider succeeded either." if chain
+                else "Backup providers are explicitly disabled for this job.")
     if job is not None and _job_route_pinned(job):
         return (
             "This job is pinned to its own provider/model, so it does not fall back to "
@@ -1704,12 +1717,13 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
-    global config (None lets resolve_runtime_provider read it). A pinned job has no chain here
-    (``_job_fallback_chain``): its resolve failure is the job's failure."""
+    global config (None lets resolve_runtime_provider read it). Pinned jobs may use only their
+    explicit chain; unpinned jobs may inherit the global chain."""
     from hermes_cli.runtime_provider import (
         resolve_runtime_provider, format_runtime_provider_error)
     from hermes_cli.auth import AuthError
 
+    chain = _job_fallback_chain(job, jc.cfg) or []
     model = jc.model
     requested = job.get("provider") or jc.cron_default_provider or None
     try:
@@ -1731,7 +1745,6 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         if not (is_auth or is_transient_net):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
-        chain = _job_fallback_chain(job, jc.cfg) or []
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -2439,6 +2452,18 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     return setup
 
 
+def _resolve_fallback_allowed_reasons(job: dict, cfg: dict) -> Optional[frozenset]:
+    """Reasons the mid-run walk may act on: the active retry policy's trigger classes, else the
+    legacy ``PROVIDER_UNAVAILABLE_REASONS`` gate, else no gate (unpinned global chain)."""
+    from cron.retry_policy import resolve_policy
+    policy = resolve_policy(job, cfg)
+    if policy is not None:
+        return policy["allowed_reasons"]
+    if job.get("fallback_providers") is not None:
+        return PROVIDER_UNAVAILABLE_REASONS
+    return None
+
+
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db, persistence=None):
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
@@ -2474,6 +2499,23 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         session_id=session_id,
         session_db=session_db, persistence=persistence,
     )
+
+
+def _attach_model_attempt_audit(agent, job: dict, job_id: str, fire_id: str, cfg: dict):
+    """Attach the per-attempt model audit callback + policy backoff map when a retry policy is
+    active for this job. Returns the audit object, or None for legacy behavior. Never raises."""
+    try:
+        from cron.retry_policy import ModelAttemptAudit, resolve_policy
+        policy = resolve_policy(job, cfg)
+        if policy is None:
+            return None
+        audit = ModelAttemptAudit(job_id, fire_id, hermes_home=_get_hermes_home())
+        agent._attempt_audit_cb = audit.agent_callback
+        agent._retry_backoff_seconds = policy.get("backoff_by_reason") or {}
+        return audit
+    except Exception:
+        logger.debug("Job '%s': model attempt audit attach failed", job_id, exc_info=True)
+        return None
 
 
 class _FireAudit:
@@ -2565,10 +2607,12 @@ def run_job(
         agent = _construct_cron_agent(AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
+        _attempt_audit = _attach_model_attempt_audit(agent, job, job_id, _audit.fire_id, _cfg)
 
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
+
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -2588,6 +2632,10 @@ def run_job(
         )
         logger.info("Job '%s' completed successfully", job_name)
         _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
+        if _attempt_audit is not None:
+            _attempt_audit.finish(result, None,
+                                  model=getattr(agent, "model", None),
+                                  provider=getattr(agent, "provider", None))
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
@@ -2616,6 +2664,10 @@ def run_job(
         # No audit row when we failed before the agent existed; the audit write must never raise.
         if _audit is not None:
             _audit.write({}, error_msg)
+            if _attempt_audit is not None:
+                _attempt_audit.finish({}, error_msg,
+                                      model=getattr(agent, "model", None),
+                                      provider=getattr(agent, "provider", None))
         from cron.scheduler_diagnostics import format_run_error
         output = (
             _run_doc_header(job, f"{job_name} (FAILED)", job_id, prompt)

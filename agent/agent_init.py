@@ -2078,6 +2078,7 @@ def init_agent(
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+    fallback_allowed_reasons: set[str] | frozenset[str] | None = None,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2153,7 +2154,7 @@ def init_agent(
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
-    _init_fallback_chain(agent, fallback_model)
+    _init_fallback_chain(agent, fallback_model, fallback_allowed_reasons)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     persistence = persistence if persistence is not None else stand_in_interface(session_db)
     _init_session_state(

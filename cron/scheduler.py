@@ -170,6 +170,20 @@ def _failure_streak_nudge(job: dict) -> str:
     if streak < threshold:
         return ""
     job_ref = job.get("name") or job.get("id") or "this job"
+    auto_pause_threshold = 10
+    try:
+        auto_pause_threshold = int(
+            ((cfg.get("cron") or {}) if isinstance(cfg, dict) else {}).get(
+                "auto_pause_failure_threshold", 10
+            )
+        )
+    except (TypeError, ValueError):
+        auto_pause_threshold = 10
+    if auto_pause_threshold > 0 and streak >= auto_pause_threshold:
+        return (
+            f"\nThis job reached {streak} consecutive failures and was auto-paused to prevent failure fatigue. "
+            f"Fix its prompt/config, then re-enable with `hermes cron resume {job_ref}`."
+        )
     return (
         f"\nThis job has failed {streak} runs in a row — worth a review. "
         f"Fix its prompt/config, or pause it with `hermes cron pause {job_ref}` "
@@ -1277,6 +1291,19 @@ def _write_usage_audit(record: dict) -> None:
         line = json.dumps(record, ensure_ascii=False)
         with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        # Soft warning only: a single fire above the prompt-token ceiling is flagged but never
+        # blocks the run. 150k is the ceiling used by the bounty judge alongside the 120K
+        # per-request compression guard (profile config.yaml, threshold_tokens).
+        tokens = record.get("prompt_tokens")
+        try:
+            over = isinstance(tokens, (int, float)) and tokens > 150000
+        except Exception:
+            over = False
+        if over:
+            logger.warning(
+                "soft warning: job %s run %s used %s prompt tokens (> 150000)",
+                record.get("job_id"), record.get("fire_id"), tokens,
+            )
     except Exception as e:
         logger.warning("usage_audit write failed: %s", e)
 
@@ -2434,6 +2461,14 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
+    # Pre-flight model health check: probe the resolved route; on failure, switch to the first
+    # healthy fallback entry and log the switch. Runs before reasoning config so the swapped
+    # model gets its own reasoning config. Never raises.
+    try:
+        from cron.model_health import preflight_model_health
+        setup = preflight_model_health(job, job_id, job_name, jc, setup)
+    except Exception:
+        logger.debug("Job '%s': pre-flight health check skipped", job_id, exc_info=True)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model)
     )
@@ -2481,6 +2516,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         reasoning_config=setup.reasoning_config,
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
+        fallback_allowed_reasons=_resolve_fallback_allowed_reasons(job, _cfg),
         credential_pool=setup.credential_pool,
         providers_allowed=pr.get("only"),
         providers_ignored=pr.get("ignore"),
@@ -2499,6 +2535,66 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         session_id=session_id,
         session_db=session_db, persistence=persistence,
     )
+
+
+def _start_prompt_budget_watch(agent, fire_id: str, job: dict, poll_interval: float = 2.0):
+    """Start the per-fire prompt-budget watch. Returns a no-raise stopper.
+
+    The watch is advisory: a daemon thread polls the agent's provider-reported accumulated
+    prompt tokens (``agent.session_prompt_tokens``) and emits the one-shot 80%
+    ``token_budget_warning`` event. No agent means there is nothing to track (script jobs are
+    gated earlier); the stopper is a no-op either way."""
+    from cron.prompt_budget import (
+        TokenBudgetLedger, emit_token_budget_warning, resolve_max_prompt_tokens,
+    )
+
+    def _stop():
+        return None
+
+    if agent is None:
+        return _stop
+
+    max_tokens = resolve_max_prompt_tokens(job)
+    ledger = TokenBudgetLedger(str(job.get("id") or ""), fire_id, max_tokens)
+    stop_event = threading.Event()
+    thread: Optional[threading.Thread] = None
+
+    def _check_and_emit():
+        try:
+            tokens = getattr(agent, "session_prompt_tokens", None)
+            if isinstance(tokens, bool):
+                return
+            if tokens is None:
+                return
+            event = ledger.update_provider(int(tokens))
+            if event is not None:
+                emit_token_budget_warning(event, hermes_home=_get_hermes_home())
+        except Exception:
+            pass
+
+    def _poll():
+        while not stop_event.wait(poll_interval):
+            _check_and_emit()
+
+    try:
+        thread = threading.Thread(
+            target=_poll, name=f"cron-budget-{str(job.get('id'))[:8]}", daemon=True)
+        thread.start()
+    except Exception:
+        thread = None
+
+    def _stop():
+        try:
+            stop_event.set()
+            if thread is not None:
+                thread.join(timeout=5.0)
+            # Final check after the agent's last turn: never emit on a stale poll.
+            _check_and_emit()
+        except Exception:
+            pass
+
+    return _stop
+
 
 
 def _attach_model_attempt_audit(agent, job: dict, job_id: str, fire_id: str, cfg: dict):
@@ -2542,6 +2638,17 @@ class _FireAudit:
 
 
 
+def _token_ceiling_post_fire(job: dict) -> None:
+    """Post-fire accounting: re-sum the rolling window and pause + alert if the job just crossed
+    its ceiling. Never raises."""
+    try:
+        from cron.token_ceiling import check_and_act
+
+        check_and_act(job, hermes_home=_get_hermes_home())
+    except Exception as exc:
+        logger.debug("token_ceiling post-fire check failed for job %s: %s", job.get("id"), exc)
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
@@ -2578,6 +2685,7 @@ def run_job(
     model = ""
     _session_db = None
     _audit: Optional[_FireAudit] = None
+    _attempt_audit = None
     _worker_state: dict = {}
     scope = None
     try:
@@ -2608,11 +2716,17 @@ def run_job(
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
         _attempt_audit = _attach_model_attempt_audit(agent, job, job_id, _audit.fire_id, _cfg)
+        from cron.budget_guard import attach_budget_guard
 
-        result = _run_agent_with_watchdog(
-            agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
+        _budget_guard = attach_budget_guard(agent, job, _audit.fire_id, hermes_home=_get_hermes_home())
+        _watch_stop = _start_prompt_budget_watch(agent, _audit.fire_id, job)
 
+        try:
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+        finally:
+            _watch_stop()
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
@@ -2636,6 +2750,7 @@ def run_job(
             _attempt_audit.finish(result, None,
                                   model=getattr(agent, "model", None),
                                   provider=getattr(agent, "provider", None))
+        _token_ceiling_post_fire(job)
         return True, output, final_response, None
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
@@ -2668,6 +2783,7 @@ def run_job(
                 _attempt_audit.finish({}, error_msg,
                                       model=getattr(agent, "model", None),
                                       provider=getattr(agent, "provider", None))
+            _token_ceiling_post_fire(job)
         from cron.scheduler_diagnostics import format_run_error
         output = (
             _run_doc_header(job, f"{job_name} (FAILED)", job_id, prompt)
@@ -2832,6 +2948,11 @@ def run_one_job(
             claim = job.get("fire_claim")
             owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
             delivery_error = delivery_outcome = None
+            from cron.bot_chat_receipts import pending_metadata, verification_fields
+
+            mark_kwargs = {}
+            if job.get("no_agent"):
+                job.update(verification_fields(job, include_delivery=False))
             try:
                 # A pre-handoff dispatch failure is a job failure like any other: it
                 # must open an incident and leave through the job's failure lane
@@ -2842,6 +2963,10 @@ def run_one_job(
                     with _fire_secret_scope():
                         delivery_error, delivery_outcome = _deliver_crash_failure(
                             job, error, adapters=adapters, loop=loop)
+                if job.get("no_agent"):
+                    mark_kwargs["delivery_verification"] = verification_fields(job)
+                    if job.get("last_delivery_queued"):
+                        mark_kwargs["execution_id"] = execution_id
                 from cron.unreachable_retry import is_retry_run
                 mark_job_run(
                     job["id"],
@@ -2851,11 +2976,14 @@ def run_one_job(
                     **({"expected_fire_owner": owner} if owner else {}),
                     # A ladder re-run's occurrence already counted toward repeat.
                     **({"ladder_rung": True} if is_retry_run(job) else {}),
+                    **mark_kwargs,
                 )
             finally:
+                pending = pending_metadata(job) if delivery_outcome in ("queued", "failed") else None
                 finish_execution(
                     execution_id, success=False, error=error,
-                    delivery_outcome=delivery_outcome)
+                    delivery_outcome=delivery_outcome,
+                    **({"bot_chat_pending": pending} if pending else {}))
             return True
         if handed_off:
             from cron.scheduler_worker_failure import record_unknown_worker_outcome
@@ -3280,6 +3408,10 @@ def _run_one_job_body(
         execution_id = create_execution(
             job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))["id"]
     job = dict(job, execution_id=execution_id)
+    if job.get("no_agent"):
+        from cron.bot_chat_receipts import verification_fields
+
+        job.update(verification_fields(job, include_delivery=False))
     # The execution id is resolved BEFORE the fence so ``hermes cron cancel`` can join the same
     # cancel seam: the marker it writes is polled by whichever process owns this attempt.
     fence = _FireOwnership(job, claim_lost, transport_cancel, CancelRequest(execution_id))
@@ -3464,6 +3596,12 @@ def _run_one_job_body(
                     mark_kwargs["expected_fire_owner"] = fire_owner
                 if contained:
                     mark_kwargs["delivery_error"] = delivery_error
+                if job.get("no_agent"):
+                    from cron.bot_chat_receipts import verification_fields
+
+                    mark_kwargs["delivery_verification"] = verification_fields(job, include_delivery=contained)
+                    if contained and job.get("last_delivery_queued"):
+                        mark_kwargs["execution_id"] = execution_id
                 from cron.unreachable_retry import is_retry_run
                 if is_retry_run(job):
                     # A crashed ladder re-run: its occurrence already counted toward repeat.
@@ -3473,8 +3611,11 @@ def _run_one_job_body(
             # Never let bookkeeping mask the original interruption.
             logger.error("Failed to record interrupted run for job %s: %s", job["id"], record_err)
         try:
-            finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome)
+            from cron.bot_chat_receipts import pending_metadata
+
+            pending = pending_metadata(job) if contained and delivery_outcome in ("queued", "failed") else None
+            finish_execution(execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome,
+                             **({"bot_chat_pending": pending} if pending else {}))
         except Exception as record_err:
             logger.error("Failed to finish execution record for job %s: %s", job["id"], record_err)
         if not contained:
@@ -4221,6 +4362,19 @@ def _sweep_mcp_orphans() -> None:
 
 def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
     """Run one due job via the shared ``run_one_job`` body."""
+    # Pre-fire token ceiling gate: a job over its rolling-window ceiling is paused and skipped
+    # without dispatching. Never raises.
+    try:
+        from cron.token_ceiling import check_and_act
+
+        gate = check_and_act(job, hermes_home=_get_hermes_home())
+        if gate.get("action") in ("paused", "alerted", "already_paused"):
+            logger.info("Job '%s' skipped by token ceiling gate (%s, used=%s, ceiling=%s)",
+                        job.get("name") or job.get("id"), gate.get("action"),
+                        gate.get("used"), gate.get("ceiling"))
+            return True
+    except Exception as exc:
+        logger.debug("token_ceiling pre-fire gate failed for job %s: %s", job.get("id"), exc)
     # Claim only when the worker actually starts, so a queued lease can't expire first.
     try:
         claimed = claim_job_for_fire(job["id"], return_job=True)

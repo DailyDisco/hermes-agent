@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
+from agent.agent_init_fallback import _fallback_entry_key
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
@@ -1402,7 +1403,8 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
         context_length=ctx_len.context_length if ctx_len else None,
         base_url=getattr(agent, "_anthropic_base_url", None),
         fast_mode=request_overrides.get("speed") == "fast",
-        drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)))
+        drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)),
+        context_editing=bool(getattr(agent, "_anthropic_context_editing_enabled", True)))
     # Portal reads ``tags`` / ``session_id`` on its Messages route too, but the profile hook
     # is only consulted by the OpenAI-wire transport — merge here to keep sticky routing.
     return _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs, api_messages)
@@ -1756,11 +1758,6 @@ def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:
             last = matches[-1]
             sp = f"{sp[:last.start()]}{label}: {value}{sp[last.end():]}"
     agent._cached_system_prompt = sp
-
-
-def _fallback_entry_key(fb: dict) -> tuple[str, str, str]:
-    return (str(fb.get("provider") or "").strip().lower(), str(fb.get("model") or "").strip(),
-            str(fb.get("base_url") or "").strip().rstrip("/"))
 
 
 def _fallback_entry_unavailable_without_network(agent, fb: dict) -> Optional[str]:
@@ -3375,14 +3372,35 @@ class _StreamingCall(StreamingWaitMonitor):
 
         from agent import relay_llm
         from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
+        from agent.anthropic_context_editing import (
+            is_context_editing_rejection,
+            mark_context_editing_refused,
+            strip_context_editing_from_kwargs,
+        )
         accumulator = relay_llm.AnthropicStreamAccumulator()
 
         def _open_anthropic_stream(next_api_kwargs: dict[str, Any]):
             final_kwargs = dict(next_api_kwargs)
             sanitize_anthropic_kwargs(final_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
-            manager = request_client.messages.stream(**final_kwargs)
-            _stream_context["manager"] = manager
-            return normalize_stream_usage(manager.__enter__())
+            try:
+                manager = request_client.messages.stream(**final_kwargs)
+                _stream_context["manager"] = manager
+                return normalize_stream_usage(manager.__enter__())
+            except Exception as exc:  # health: allow BLE001 -- inspects proxy 4xx refusal before falling back
+                if not is_context_editing_rejection(exc):
+                    raise
+                base_url = getattr(self.agent, "_anthropic_base_url", None)
+                mark_context_editing_refused(base_url)
+                if not strip_context_editing_from_kwargs(final_kwargs):
+                    raise
+                logger.info(
+                    "%sAnthropic endpoint %s rejected context_management; retrying without context editing",
+                    getattr(self.agent, "log_prefix", ""),
+                    base_url or "default",
+                )
+                manager = request_client.messages.stream(**final_kwargs)
+                _stream_context["manager"] = manager
+                return normalize_stream_usage(manager.__enter__())
 
         def _anthropic_stream_created(raw_stream: Any) -> None:
             _stream_context["stream"] = raw_stream

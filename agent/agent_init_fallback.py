@@ -1,4 +1,4 @@
-"""Init-time fallback chain: entry normalization, chain setup, and the fallback's api_mode."""
+"""Fallback chain entries, initialization, and primary runtime restoration snapshot."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
-def _init_fallback_chain(agent, fallback_model):
+def _init_fallback_chain(agent, fallback_model, fallback_allowed_reasons=None):
     # Stable pool-entry identity: OAuth refreshes can replace the token before a failed
     # request is recovered, so the key value alone can't attribute the failure.
     from agent.agent_runtime_helpers import sync_credential_pool_entry_id
@@ -27,6 +27,7 @@ def _init_fallback_chain(agent, fallback_model):
 
     # Ordered backups tried when the primary is exhausted (legacy single-dict or list).
     agent._fallback_chain = _fallback_entries(fallback_model)
+    agent._fallback_allowed_reasons = fallback_allowed_reasons
     agent._fallback_index = 0
     agent._fallback_activated = getattr(agent, "_fallback_activated", False)
     # Legacy attribute kept for backward compat (tests, external callers)
@@ -60,3 +61,8 @@ def recompute_init_fallback_api_mode(agent, fb_client) -> None:
         return
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
+
+
+def _fallback_entry_key(fb: dict) -> tuple[str, str, str]:
+    return (str(fb.get("provider") or "").strip().lower(), str(fb.get("model") or "").strip(),
+            str(fb.get("base_url") or "").strip().rstrip("/"))

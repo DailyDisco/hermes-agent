@@ -357,6 +357,24 @@ def _adopt_provider_context_limit(st: _Recovery, error_msg: str, old_ctx: int) -
     return None
 
 
+def _busy_server_fallback(st: _Recovery, _retry: TurnRetryState) -> bool:
+    """Switch to the next rung of an explicit fallback chain (a cron job's or webhook route's: one
+    gated to provider-availability reasons) after a local server rejected a request the transcript
+    cannot explain. Other requests hold that server's shared context, so the server is unavailable,
+    not the conversation too long. Sessions on a profile chain keep the retryable failure."""
+    agent = st.agent
+    if not isinstance(getattr(agent, "_fallback_allowed_reasons", None), (set, frozenset)):
+        return False
+    if getattr(agent, "_fallback_index", 0) >= len(getattr(agent, "_fallback_chain", None) or ()):
+        return False
+    if not agent._try_activate_fallback(reason=FailoverReason.overloaded):
+        return False
+    from agent.conversation_loop import _arm_fallback_restart
+    st.active_system_prompt = _arm_fallback_restart(agent, st.api_messages, st.active_system_prompt, _retry)
+    st.compression_attempts = 0
+    return True
+
+
 def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: str) -> OverflowVerdict:
     """Context-length error. Two shapes: "prompt too long" = INPUT overflows the window
     (shrink context_length + compress); "max_tokens too large" = input fits but
@@ -407,6 +425,14 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
         and isinstance(window, int) and window > 0
         and request_tokens < window * _UNEXPLAINED_REJECTION_FRACTION
     ):
+        # An explicit fallback chain (cron job, webhook route) counts a busy server as unavailable.
+        if _busy_server_fallback(st, _retry):
+            logger.warning(
+                "%sLocal server rejected ~%s of %s tokens while its shared context was busy; "
+                "explicit fallback chain moved on to %s", agent.log_prefix, f"{request_tokens:,}",
+                f"{window:,}", agent.model,
+            )
+            return st.done("break")
         return st.fail_turn(
             site_copy("server_context_rejection", model=agent.model, tokens=request_tokens, window=window),
             notices=(
@@ -438,6 +464,16 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
         # Rebuild the full request and force normal preflight to honor it; message
         # count alone doesn't prove system/tool-inclusive pressure fell.
         st.provider_overflow_recovery_pending = True
+        _retry.restart_with_compressed_messages = True
+        return st.done("break")
+
+    cur_stage = int(getattr(agent, "_overflow_stage", 0) or 0)
+    if cur_stage < 3:
+        next_stage = cur_stage + 1
+        agent._overflow_stage = next_stage
+        agent._buffer_diagnostic_status(
+            f"Escalating request-only overflow view to stage {next_stage}/3 and retrying..."
+        )
         _retry.restart_with_compressed_messages = True
         return st.done("break")
 

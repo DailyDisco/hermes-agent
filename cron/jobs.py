@@ -296,18 +296,18 @@ def _release_flock(lock_fd) -> None:
 
 
 @contextlib.contextmanager
-def _jobs_lock():
+def _jobs_lock(*, require_cross_process: bool = False):
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
     reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
     degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    scheduler. Metadata reconciliation can require the cross-process lock and skip otherwise."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
         try:
-            yield
+            yield not require_cross_process or _jobs_lock_state.cross_process
         finally:
             _jobs_lock_state.depth -= 1
         return
@@ -320,12 +320,15 @@ def _jobs_lock():
         # See #80703.
         _jobs_lock_state.load_stamp = None
         lock_fd = None
+        _jobs_lock_state.cross_process = False
         try:
             try:
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
                 lock_fd.seek(0)
-                if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
+                _jobs_lock_state.cross_process = acquired is True
+                if acquired is False:
                     logger.error(
                         "Timed out after %.0fs waiting for the cron "
                         "jobs lock (%s) — another process is holding "
@@ -340,13 +343,14 @@ def _jobs_lock():
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
             try:
-                yield
+                yield not require_cross_process or _jobs_lock_state.cross_process
             finally:
                 if lock_fd is not None:
                     _release_flock(lock_fd)
         finally:
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
+            _jobs_lock_state.cross_process = False
 
 
 @contextlib.contextmanager
@@ -2435,6 +2439,24 @@ def _record_run_outcome(
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
+        auto_pause_threshold = 10
+        try:
+            from hermes_cli.config import load_config_readonly
+            cron_cfg = (load_config_readonly() or {}).get("cron") or {}
+            if isinstance(cron_cfg, dict) and "auto_pause_failure_threshold" in cron_cfg:
+                auto_pause_threshold = int(cron_cfg["auto_pause_failure_threshold"])
+        except (ImportError, OSError, TypeError, ValueError):
+            auto_pause_threshold = 10
+        schedule_kind = (job.get("schedule") or {}).get("kind")
+        if (
+            auto_pause_threshold > 0
+            and schedule_kind in {"cron", "interval"}
+            and job["failure_streak"] >= auto_pause_threshold
+        ):
+            job["enabled"] = False
+            job["auto_paused_reason"] = (
+                f"auto-paused after {job['failure_streak']} consecutive failures"
+            )
         # Sticky last-failure stamp (#118354): the next success resets last_status and
         # failure_streak, which erases the only job-level trace that a run ever failed —
         # a monitor sampling jobs.json then sees a permanently green job. last_failure
@@ -2510,6 +2532,7 @@ def mark_job_run(
     *,
     expected_fire_owner: Optional[str] = None,
     execution_id: Optional[str] = None,
+    delivery_verification: Optional[dict[str, Any]] = None,
     model_unreachable: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
@@ -2551,6 +2574,16 @@ def mark_job_run(
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
         _record_run_outcome(job, success, error, delivery_error, status, now)
+        if delivery_verification is not None:
+            job.update((key, value) for key, value in delivery_verification.items() if not key.startswith("_"))
+            if delivery_verification.get("last_delivery_queued"):
+                job["last_delivery_queued_execution_id"] = execution_id
+            else:
+                job.pop("last_delivery_queued_execution_id", None)
+        elif job.get("no_agent") and job.get("last_delivery_queued_execution_id"):
+            # A newer completion without delivery evidence cannot inherit a prior script's report.
+            job["last_delivery_queued"] = None
+            job.pop("last_delivery_queued_execution_id", None)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
             from cron.scheduler_authority import replayable_completions as live
@@ -2884,6 +2917,109 @@ def _sweep_completed_oneshots(
             logger.debug(
                 "Retention sweep skipped malformed job record %r", rj.get("id", "?"), exc_info=True)
     return removed
+
+
+# --- Collision-aware jitter ---
+
+_COLLISION_JITTER_MAX_SECONDS = 120.0
+_COLLISION_MIN_JOBS = 3
+
+
+def _host_wide_raw_jobs(current_jobs: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    """Raw job records across every profile served on this host (default + named).
+
+    Reads each profile's cron/jobs.json directly (no repair side effects) so bucket counts
+    reflect the host-wide pileup, not just the active profile's own jobs.json. Records are
+    tagged with ``_profile`` so the same bare job id in two profiles counts as two jobs.
+    The active profile's in-memory (repaired) records are overlaid when ``current_jobs`` is
+    given, so mid-scan repairs (e.g. a self-disabled half-paused job) are reflected.
+    """
+    try:
+        home = _current_cron_store().jobs_file.parent.parent.resolve()
+        # A named profile's store lives at <host>/profiles/<name>/cron/jobs.json; the host root
+        # is two levels up. The default profile's store lives at <host>/cron/jobs.json.
+        if home.parent.name == "profiles":
+            active_name = home.parent.name
+            home = home.parent.parent
+        else:
+            active_name = "default"
+    except Exception:
+        return []
+    candidates: list[tuple[str, Path]] = [("default", home)]
+    profiles_dir = home / "profiles"
+    try:
+        if profiles_dir.is_dir():
+            for entry in sorted(profiles_dir.iterdir()):
+                if entry.is_dir():
+                    candidates.append((entry.name, entry))
+    except Exception:
+        pass
+    jobs: list[dict[str, Any]] = []
+    for name, pdir in candidates:
+        if name == active_name and current_jobs is not None:
+            for j in current_jobs:
+                if isinstance(j, dict):
+                    jobs.append({**j, "_profile": name})
+            continue
+        jobs_file = pdir / "cron" / "jobs.json"
+        try:
+            with open(jobs_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            lst = data.get("jobs", [])
+            if isinstance(lst, dict):
+                lst = [{**v, "id": v.get("id") or k} for k, v in lst.items() if isinstance(v, dict)]
+            if not isinstance(lst, list):
+                continue
+        elif isinstance(data, list):
+            lst = data
+        else:
+            continue
+        for j in lst:
+            if isinstance(j, dict):
+                jobs.append({**j, "_profile": name})
+    return jobs
+
+
+def _collision_bucket_counts(raw_jobs: list[dict[str, Any]]) -> dict[tuple[int, int], set]:
+    """Distinct enabled, non-terminal jobs per (hour, minute) bucket of next_run_at.
+
+    Bucket is the wall-clock minute+hour in the job's own zone (profile zone when unpinned),
+    matching how the scheduler expresses schedules. Jobs with no parseable next_run_at are
+    skipped. Distinctness is per (profile, id) so the same bare id in two profiles counts twice.
+    """
+    counts: dict[tuple[int, int], set] = {}
+    for rj in raw_jobs:
+        if not isinstance(rj, dict):
+            continue
+        if not rj.get("enabled", True):
+            continue
+        try:
+            if is_terminal_job(rj):
+                continue
+        except Exception:
+            pass
+        next_run = rj.get("next_run_at")
+        if not next_run:
+            continue
+        zone = jobs_time.zone_for_job(rj)
+        dt = _parse_aware(next_run, zone)
+        if dt is None:
+            continue
+        key = (dt.hour, dt.minute)
+        profile = rj.get("_profile")
+        counts.setdefault(key, set()).add(f"{profile}:{rj.get('id')}" if profile else str(rj.get("id")))
+    return counts
+
+
+def _collision_jitter_offset(job_id: Any, next_run: str) -> float:
+    """Deterministic pseudo-random offset in [0, 120] seconds for one occurrence."""
+    import hashlib
+    digest = hashlib.sha256(f"collision|{job_id}|{next_run}".encode()).hexdigest()
+    return (int(digest, 16) % (int(_COLLISION_JITTER_MAX_SECONDS * 1000) + 1)) / 1000.0
+
 
 
 # --- Due scan ---
@@ -3241,6 +3377,39 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         return False
     d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now):
+        return False
+
+    # Per-occurrence jitter: a job with ``jitter_seconds`` fires at next_run_dt + a stable
+    # pseudo-random offset in [0, jitter_seconds], derived from (job_id, next_run_at) so the
+    # same occurrence always gets the same offset across ticks. Manual triggers fire as-is.
+    explicit_offset = 0.0
+    jitter = job.get("jitter_seconds")
+    if jitter and not manual_run:
+        try:
+            jitter = float(jitter)
+        except (TypeError, ValueError):
+            jitter = 0.0
+        if jitter > 0:
+            import hashlib
+            digest = hashlib.sha256(f"{job.get('id')}|{next_run}".encode()).hexdigest()
+            explicit_offset = (int(digest, 16) % (int(jitter * 1000) + 1)) / 1000.0
+
+    # Collision-aware jitter: a timer whose minute+hour bucket holds >=3 distinct jobs fires at
+    # next_run_dt + a stable pseudo-random offset in [0, 120], derived from (job_id, next_run_at).
+    # Applied at scheduling time only; nominal times are never mutated. The combined shift is
+    # capped at 120s. Manual triggers fire as-is.
+    collision_offset = 0.0
+    if not manual_run:
+        counts = getattr(scan, "_bucket_counts_cache", None)
+        if counts is None:
+            counts = _collision_bucket_counts(_host_wide_raw_jobs(scan.raw_jobs))
+            scan._bucket_counts_cache = counts
+        dt = _parse_aware(next_run, zone)
+        if dt is not None and len(counts.get((dt.hour, dt.minute), ())) >= _COLLISION_MIN_JOBS:
+            collision_offset = _collision_jitter_offset(job.get("id"), next_run)
+
+    offset = min(max(explicit_offset, collision_offset), _COLLISION_JITTER_MAX_SECONDS)
+    if offset > 0 and now < d.next_run_dt + timedelta(seconds=offset):
         return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.

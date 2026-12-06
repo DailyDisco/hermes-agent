@@ -196,6 +196,21 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
         return None, _error_response('No user message found in input', 400)
     if body.get('truncation') == 'auto':
         history = _auto_truncate_response_history(history)
+    # Pre-flight prompt-size guard before admission/dispatch: an oversized inbound prompt is
+    # rejected with 413 code=prompt_too_large and no provider call. gateway.max_prompt_tokens.
+    from gateway.prompt_size_guard import guard_inbound_request, rejection_context
+    from gateway.platforms.api_server import (
+        _api_request_profile, _prompt_size_rejection_response)
+    _size_check = guard_inbound_request(
+        {'system': instructions, 'messages': [*history, {'role': 'user', 'content': user_message}]},
+        route='responses',
+        context=rejection_context(
+            adapter._request_audit_context(request),
+            request_id=request_id, model=body.get('model'),
+            profile=_api_request_profile.get()))
+    if _size_check is not None and not _size_check['allowed']:
+        return None, _prompt_size_rejection_response(
+            _size_check, route='responses', request_id=request_id)
     declared_selected = not stored_session_id and bool(gateway_session_key)
     session_id = stored_session_id or await asyncio.to_thread(
         adapter._declared_conversation_session, gateway_session_key) or str(uuid.uuid4())

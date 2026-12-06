@@ -2051,6 +2051,13 @@ DEFAULT_CONFIG = {
         },
     },
     "gateway": {  # Gateway settings (messaging platforms: Telegram, Discord, Slack, ...).
+        # Pre-flight prompt-size guard for the OpenAI-compatible API request pipeline
+        # (/v1/chat/completions, /v1/responses, /v1/runs): an inbound request whose composed
+        # prompt exceeds this many tokens is rejected with HTTP 413 code=prompt_too_large
+        # BEFORE any provider dispatch, forcing the caller to chunk. The count is an estimate
+        # (the existing rough estimator, tagged "estimate") unless the request carries a
+        # provider-reported prompt_tokens. Positive integer; invalid/absent -> 500000.
+        "max_prompt_tokens": 500_000,
         "unmanaged_idle_exit_seconds": 600,  # client-auto-started gateway only; 0 disables
         # Seconds a SIGTERM-interrupted agent unwinds before teardown (short: service stop budgets).
         "signal_interrupt_grace_timeout": 1,

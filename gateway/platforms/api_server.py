@@ -772,6 +772,31 @@ def _invalid_request(message: str) -> web.Response:
     return web.json_response({"error": {"message": message, "type": "invalid_request_error"}}, status=400)
 
 
+def _prompt_size_rejection_response(check: dict[str, Any], *, route: str = "",
+                                    request_id: Optional[str] = None) -> web.Response:
+    """413 + ``code=prompt_too_large`` for a failed prompt-size guard check
+    (``gateway/prompt_size_guard.py``). 413 is this server's existing oversized-payload status
+    (``body_too_large`` uses it). The envelope carries the counts so a caller can branch on
+    ``error.code`` and chunk without re-probing; ``token_source`` says whether the count was
+    provider-exact or the rough estimate. ``request_id`` (the route's identifier for the
+    request: run id, completion id, or admission id) lets the caller correlate the rejection
+    with the gateway's log line for the same request; omitted when the route has none."""
+    message = (
+        f"Prompt too large: {check['prompt_tokens']:,} {check['source']} tokens "
+        f"exceed the limit of {check['limit']:,}. Chunk the prompt and retry.")
+    body = _openai_error(message, code="prompt_too_large")
+    body["error"].update({
+        "prompt_tokens": check["prompt_tokens"],
+        "limit": check["limit"],
+        "excess_tokens": max(0, check["prompt_tokens"] - check["limit"]),
+        "token_source": check["source"],
+        "hint": "chunk the prompt and retry",
+    })
+    if request_id:
+        body["error"]["request_id"] = request_id
+    return web.json_response(body, status=413)
+
+
 _api_agent_request_reservation: ContextVar[Optional[dict[str, bool]]] = ContextVar(
     "api_agent_request_reservation", default=None)
 
@@ -1282,6 +1307,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _api_server_status_payload(self, *, heartbeat_at: Optional[float] = None) -> dict[str, Any]:
         self._reset_metrics_if_needed()
         heartbeat = self._metrics_last_heartbeat_at if heartbeat_at is None else heartbeat_at
+        from gateway.prompt_size_guard import rejection_metric_snapshot
         return {
             "host": self._host,
             "port": self._port,
@@ -1296,6 +1322,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 "tokens": self._metrics_tokens_today,
                 "latency_p95_ms": self._latency_p95_ms(self._metrics_latency_ms),
             },
+            # gateway_prompt_rejections_total as labeled rows (caller, model, count),
+            # process-lifetime: the daily metrics_today reset does not touch it.
+            "prompt_rejections": rejection_metric_snapshot(),
         }
 
     def _publish_runtime_status(self) -> None:
